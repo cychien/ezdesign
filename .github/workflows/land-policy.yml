@@ -1,0 +1,714 @@
+# Installed by `land.py setup` from the land skill. Do not edit here: change the skill and run setup again.
+#
+# This workflow is the repository's merge gate for what a person must look at: the ruleset requires its check,
+# `land/policy`, which it reports for each new head of a pull request, from this file as the default branch holds it.
+# The bot that opens pull requests cannot push workflow files, so no pull request changes the rule it is judged by.
+# A review, a label, an edited description, or a force push of the base changes the verdict through land-refresh.yml,
+# which reruns this run.
+# That job lives in its own file because GitHub reads a required check from the newest run of each workflow, so a
+# refresh run here would hide the check it refreshes.
+name: land-policy
+run-name: land/${{ github.event_name }}/${{ github.event.action }}/${{ github.event.pull_request.number }}/${{ github.event.pull_request.head.repo.id }}/${{ github.event.pull_request.head.sha }}
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  actions: read
+
+concurrency:
+  group: land-policy-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: land/policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # No checkout: the verdict reads the pull request and the base branch's .github/land.json through the API, so no
+      # code from the pull request reaches this runner.
+      - name: Decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'LAND_POLICY'
+          """The `land/policy` verdict: may this pull request merge without the owner looking at it?
+
+          This one file runs in two places and must stay importable alone (stdlib only, no relative imports):
+          - on GitHub, pasted whole by `land.py setup` into `.github/workflows/land-policy.yml`, where it is the required check,
+            and into `.github/workflows/land-refresh.yml`, which reruns that check. It lives inside workflow files because those
+            are the paths the bot cannot push (the App has no workflows permission), so no agent can change the rule it is
+            judged by;
+          - in the CLI, imported by land, so "is this PR held, and does it need a preview" is answered by the same function the
+            server uses.
+
+          The verdict is a pure function of evidence bound to the head it judges: the PR's files, labels, and description now,
+          each reviewer's latest review with the commit it was given on, the commit the `## Preview` section was built from, and
+          `.github/land.json` on the default branch (a stacked PR's stack base, never a lower layer's branch), all read live,
+          including who pushed the head, from the repository's activity log rather than the event's sender (the owner opening a
+          PR on a branch the bot pushed is not the owner pushing it).
+
+          An approval given on an older commit counts for the head only when the head's diff is, byte for byte, the diff GitHub
+          showed the reviewer. That diff is the commit against the PR's `base.sha` at the moment of the review, which the
+          review's land-refresh run records in its run-name, written by GitHub from the review event.
+          """
+          from __future__ import annotations
+
+          import dataclasses
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from typing import Callable, Optional
+
+          CHECK_NAME = "land/policy"
+          REFRESH_NAME = "land/refresh"
+          LABEL_PARKED = "land:parked"
+          LABEL_NO_REVIEW = "land:no-review"
+          LABEL_DO_NOT_MERGE = "do not merge"
+          NOT_READY_HEADING = "Not ready to merge"
+          PREVIEW_HEADING = "Preview"
+          CONFIG_PATH = ".github/land.json"
+          WORKFLOW_PATH = ".github/workflows/land-policy.yml"
+          REFRESH_PATH = ".github/workflows/land-refresh.yml"
+          WORKFLOW_PATHS = (WORKFLOW_PATH, REFRESH_PATH)
+          REVIEW_EVENT = "pull_request_review"
+          GATE_PATHS = (CONFIG_PATH, ".github/workflows/**")
+          PREVIEW_MARK = "<!-- land:preview v1 "
+          MARK_END = " -->"
+          VERDICT_EVENT = "pull_request_target"
+          # The annotation a verdict that waits for a review leaves on its check run, with the head as its message: GitHub moves
+          # an approval to the new head when it rebases a stacked layer, so the reviews list cannot tell whether one counts.
+          REVIEW_WANTED = "land/policy waits for a review"
+          VERDICT_ACTIONS = ("opened", "synchronize", "reopened")
+          RUN_NAME_PREFIX = "land"
+          CONFIG_VERSION = 1
+          MODES = ("gated", "local-merge")
+          LIST_KEYS = ("design", "content", "checks", "reviewers")
+          FILE_META = ("new file mode", "deleted file mode", "old mode", "new mode", "rename from", "rename to", "copy from", "copy to")
+          BINARY = ("Binary files ", "GIT binary patch")
+          PUSHES = ("push", "force_push", "branch_creation")
+          PUSHER_ATTEMPTS = 4
+          RERUN_WAIT_S = 300
+          POLL_S = 5
+
+
+          @dataclasses.dataclass(frozen=True)
+          class Rules:
+              """The part of `.github/land.json` the verdict uses. `unreadable` fails every PR, whatever else holds: a gate with
+              no rules is closed, and no approval opens it."""
+
+              design: tuple[str, ...] = ()
+              content: tuple[str, ...] = ()
+              reviewers: tuple[str, ...] = ()
+              preview: bool = False
+              unreadable: bool = False
+
+
+          @dataclasses.dataclass(frozen=True)
+          class Approval:
+              """A reviewer's latest review, when it is APPROVED, given on `commit`. `change_ids` are the diffs it covers: the
+              commit against the base GitHub showed the reviewer when its review run recorded that base, else, for a PR on the
+              default branch only, the commit against that branch now. `exact` says the approval also counts for `commit` itself
+              with no diff to compare: true only on the default branch, which no one rewrites, so the same commit there is the
+              same change. A stacked layer's base is a branch that can be rewritten under an unchanged head."""
+
+              login: str
+              commit: str
+              change_ids: frozenset[str]
+              exact: bool = True
+              void: Optional[str] = None  # why this approval cannot count, said in the verdict instead of a bare "waits"
+
+
+          @dataclasses.dataclass(frozen=True)
+          class Facts:
+              """The pull request as it is now, bound to `head`."""
+
+              head: str
+              author: str
+              head_pushed_by: Optional[str]         # who pushed `head` to the PR's branch, from the repository's activity log;
+                                                    # None when the log does not say (a fork, or no entry for this commit)
+              files: tuple[str, ...]
+              labels: frozenset[str]
+              body: str
+              change_id: Optional[str]
+              approvals: tuple[Approval, ...]
+              changes_requested_by: frozenset[str]
+              preview_head: Optional[str]
+              head_config_readable: bool            # True when the PR does not touch `.github/land.json`
+              owner: str
+              base_problem: Optional[str] = None    # why the PR's base cannot be judged: not the default branch, and no stack on it
+              preview_failed: bool = False          # the `## Preview` mark names the head and says its deploy failed
+
+
+          @dataclasses.dataclass(frozen=True)
+          class Verdict:
+              ok: bool
+              reasons: tuple[str, ...]
+              wants_review: bool = False  # it waits for a reviewer's approval of this head, whatever approvals GitHub lists on it
+
+
+          def config_problems(data: object) -> tuple[str, ...]:
+              """Why a decoded `.github/land.json` is not a version 1 config; () when it is. The CLI and the verdict share it."""
+              if not isinstance(data, dict):
+                  return ("the config is not a JSON object",)
+              problems = []
+              if data.get("version") != CONFIG_VERSION:
+                  problems.append(f"version must be {CONFIG_VERSION}")
+              if data.get("mode") not in MODES:
+                  problems.append(f"mode must be one of {', '.join(MODES)}")
+              for key in LIST_KEYS:
+                  value = data.get(key, [])
+                  if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
+                      problems.append(f"{key} must be a list of non-empty strings")
+              if data.get("preview") is not None and not (isinstance(data["preview"], str) and data["preview"].strip()):
+                  problems.append("preview must be a command or null")
+              if data.get("preview_cleanup") is not None:
+                  if not (isinstance(data["preview_cleanup"], str) and data["preview_cleanup"].strip()):
+                      problems.append("preview_cleanup must be a command or null")
+                  elif not data.get("preview"):
+                      problems.append("preview_cleanup needs a preview command")
+              timeout = data.get("preview_timeout_s", 600)
+              if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
+                  problems.append("preview_timeout_s must be a positive whole number of seconds")
+              unknown = sorted(set(data) - {"version", "mode", "preview", "preview_timeout_s", "preview_cleanup", *LIST_KEYS})
+              if unknown:
+                  problems.append(f"unknown keys: {', '.join(unknown)}")
+              return tuple(problems)
+
+
+          def _glob_regex(glob: str) -> str:
+              out, i = [], 0
+              while i < len(glob):
+                  if glob.startswith("**/", i):
+                      out.append("(?:[^/]+/)*")
+                      i += 3
+                  elif glob.startswith("**", i):
+                      out.append(".*")
+                      i += 2
+                  elif glob[i] == "*":
+                      out.append("[^/]*")
+                      i += 1
+                  elif glob[i] == "?":
+                      out.append("[^/]")
+                      i += 1
+                  else:
+                      out.append(re.escape(glob[i]))
+                      i += 1
+              return "".join(out)
+
+
+          def matches(path: str, glob: str) -> bool:
+              """Whether a repo-relative POSIX path matches a glob where `*` and `?` stay inside one folder and `**` crosses
+              folders (`a/**/b` also matches `a/b`)."""
+              return re.fullmatch(_glob_regex(glob), path) is not None
+
+
+          def rules(config_text: Optional[str]) -> Rules:
+              """Rules from the text of `.github/land.json`; `Rules(unreadable=True)` when it is missing, is not JSON, or is not a
+              valid version 1 config."""
+              if config_text is None:
+                  return Rules(unreadable=True)
+              try:
+                  data = json.loads(config_text)
+              except ValueError:
+                  return Rules(unreadable=True)
+              if config_problems(data):
+                  return Rules(unreadable=True)
+              return Rules(design=tuple(data.get("design", [])), content=tuple(data.get("content", [])),
+                           reviewers=tuple(data.get("reviewers", [])), preview=bool(data.get("preview")))
+
+
+          def review_reasons(files: tuple[str, ...], r: Rules) -> tuple[str, ...]:
+              """Why a person must look, one entry per matching file and kind: "gate: <path>", "design: <path>", "content: <path>".
+              The CLI deploys a preview exactly when a design or content entry exists. A renamed file counts under both names,
+              because `files` holds both."""
+              reasons = []
+              for kind, globs in (("gate", GATE_PATHS), ("design", r.design), ("content", r.content)):
+                  reasons += [f"{kind}: {path}" for path in files if any(matches(path, glob) for glob in globs)]
+              return tuple(reasons)
+
+
+          def change_id(diff: str) -> str:
+              """A digest of what a unified diff changes, blind to where the base has moved: sha256 over each file, in header
+              order, of its `diff --git` header, its mode and rename lines, and each hunk's line ranges and lines exactly, context
+              included. Merging base changes into other files, or below the PR's lines, keeps the id; any edit of the PR's own
+              lines, the same edit made at another place, and a base change above or around them in the same file change it,
+              which asks the reviewer again. A binary file has no lines, so its blob ids stand in for them."""
+              files: list[list[str]] = []
+              index: dict[int, str] = {}
+              binary: set[int] = set()
+              in_hunk = False
+              for line in diff.split("\n"):
+                  if line.startswith("diff --git "):
+                      files.append([line])
+                      in_hunk = False
+                  elif not files:
+                      continue
+                  elif line.startswith("@@"):
+                      in_hunk = True
+                      files[-1].append(line.split(" @@", 1)[0] + " @@")
+                  elif in_hunk:
+                      if line[:1] in ("+", "-", " ", "\\"):
+                          files[-1].append(line)
+                  elif line.startswith(FILE_META):
+                      files[-1].append(line)
+                  elif line.startswith("index "):
+                      index[len(files) - 1] = line.split(" ")[1]
+                  elif line.startswith(BINARY):
+                      binary.add(len(files) - 1)
+              for i in binary:
+                  files[i].append(f"binary {index.get(i, '')}")
+              digest = hashlib.sha256()
+              for block in sorted(files, key=lambda b: b[0]):
+                  digest.update(json.dumps(block, ensure_ascii=False).encode())
+                  digest.update(b"\n")
+              return digest.hexdigest()
+
+
+          def marked_not_ready(body: str, labels) -> bool:
+              return has_heading(body, NOT_READY_HEADING) or LABEL_DO_NOT_MERGE in labels
+
+
+          def has_heading(body: str, heading: str) -> bool:
+              return re.search(rf"^##\s+{re.escape(heading)}\s*$", body or "", re.M | re.I) is not None
+
+
+          def section(body: str, heading: str) -> Optional[str]:
+              """The text under `## <heading>` up to the next `## `, or None when the body has no such section."""
+              lines = (body or "").split("\n")
+              for i, line in enumerate(lines):
+                  if re.fullmatch(rf"##\s+{re.escape(heading)}\s*", line.strip(), re.I):
+                      rest = []
+                      for following in lines[i + 1:]:
+                          if following.startswith("## "):
+                              break
+                          rest.append(following)
+                      return "\n".join(rest)
+              return None
+
+
+          def preview_mark(body: str) -> Optional[dict]:
+              """The `## Preview` section's marked first line, decoded: PREVIEW_MARK, one JSON object with a 40-hex `head`, then
+              MARK_END. None for anything else. A failed deploy is a mark too, with no url, so the CLI does not deploy that head
+              again."""
+              text = section(body, PREVIEW_HEADING)
+              if text is None:
+                  return None
+              first = next((line.strip() for line in text.split("\n") if line.strip()), "")
+              if not (first.startswith(PREVIEW_MARK) and first.endswith(MARK_END)):
+                  return None
+              try:
+                  data = json.loads(first[len(PREVIEW_MARK):-len(MARK_END)])
+              except ValueError:
+                  return None
+              if not isinstance(data, dict) or not (isinstance(data.get("head"), str) and re.fullmatch(r"[0-9a-f]{40}", data["head"])):
+                  return None
+              return data
+
+
+          def preview_head(body: str) -> Optional[str]:
+              """The commit a preview was built from, for the verdict: a mark with a url. A failed deploy is no preview, and neither
+              is one removed after the pull request closed."""
+              data = preview_mark(body)
+              live = data and isinstance(data.get("url"), str) and data["url"].strip() and data.get("removed") is not True
+              return data["head"] if live else None
+
+
+          def counts(approval: Approval, facts: Facts) -> bool:
+              """The approval covers the head: the diff it covers is the head's diff exactly, or it was given on the head itself
+              where that alone means the same change (`exact`)."""
+              return (approval.exact and approval.commit == facts.head) or (facts.change_id is not None and facts.change_id in approval.change_ids)
+
+
+          def counting(facts: Facts, r: Rules) -> tuple[Approval, ...]:
+              """The approvals by a reviewer, not since replaced by their request for changes, that count for the head."""
+              reviewers = r.reviewers or (facts.owner,)
+              return tuple(a for a in facts.approvals if a.login in reviewers and a.login not in facts.changes_requested_by and counts(a, facts))
+
+
+          def reviewed_by_owner(facts: Facts, r: Rules) -> Optional[str]:
+              """The reviewer this head counts as reviewed by, or None.
+
+              reviewers = r.reviewers or (facts.owner,)
+              facts.author in reviewers and facts.head_pushed_by == facts.author
+                                              -> facts.author: the owner opened it and pushed this head with their own login, as
+                                                 setup does for the workflow and the config. GitHub lets nobody approve their own
+                                                 PR, so authorship stands for the review. A head the bot pushed onto it does not.
+              the first of counting(facts, r) -> its login
+              else                            -> None
+              """
+              reviewers = r.reviewers or (facts.owner,)
+              if facts.author in reviewers and facts.head_pushed_by == facts.author:
+                  return facts.author
+              found = counting(facts, r)
+              return found[0].login if found else None
+
+
+          def preview_current(facts: Facts, r: Rules) -> bool:
+              """`## Preview` counts for the head: built from it, or from the commit of an approval that counts for the head,
+              since the reviewer approved that commit having seen its preview and the head carries the same diff."""
+              return facts.preview_head is not None and (facts.preview_head == facts.head or
+                                                         any(a.commit == facts.preview_head for a in counting(facts, r)))
+
+
+          def verdict(facts: Facts, r: Rules) -> Verdict:
+              """
+              base_problem                    -> fail: a base other than the default branch has no rules to judge by
+              r.unreadable                    -> fail; no approval, label, or authorship releases it
+              LABEL_PARKED in labels          -> fail
+              a `## Not ready to merge` heading, or LABEL_DO_NOT_MERGE
+                                              -> fail
+              CONFIG_PATH in files and its head copy does not parse
+                                              -> fail
+              held = any "gate:" reason, or (any reason and LABEL_NO_REVIEW not in labels)
+              not held                        -> pass
+              by = reviewed_by_owner(facts, r)
+              by is None                      -> fail, waits for a reviewer's approval of this head
+              by is the author                -> pass
+              r.preview and a design or content reason and not preview_current(facts, r)
+                                              -> fail, the steward deploys one for this head and the edit reruns the verdict
+              else                            -> pass
+
+              The ruleset does not dismiss stale approvals; this function is what binds an approval to a head.
+              """
+              if facts.base_problem:
+                  return Verdict(False, (facts.base_problem,))
+              if r.unreadable:
+                  return Verdict(False, ("the base branch's .github/land.json is missing or unreadable; no PR merges until the owner repairs it",))
+              if LABEL_PARKED in facts.labels:
+                  return Verdict(False, ("parked: the steward gave up after two fix rounds; the owner decides",))
+              if marked_not_ready(facts.body, facts.labels):
+                  return Verdict(False, ("the description lists a verification check that failed or could not run",))
+              if CONFIG_PATH in facts.files and not facts.head_config_readable:
+                  return Verdict(False, (f"this PR's {CONFIG_PATH} is not a valid version {CONFIG_VERSION} config",))
+              reasons = review_reasons(facts.files, r)
+              gate = any(reason.startswith("gate:") for reason in reasons)
+              if not (gate or (reasons and LABEL_NO_REVIEW not in facts.labels)):
+                  why = "the owner waived review of this PR" if reasons else "no design, content, or gate path changed"
+                  return Verdict(True, (f"passes: {why}",))
+              reviewers = r.reviewers or (facts.owner,)
+              by = reviewed_by_owner(facts, r)
+              if by is None:
+                  voided = tuple(f"{a.login}'s approval of {a.commit[:12]} does not count: {a.void}" for a in facts.approvals if a.void and a.login in reviewers)
+                  return Verdict(False, (f"waits for {' or '.join(reviewers)} to approve {facts.head[:12]}", *voided, *reasons), wants_review=True)
+              if by == facts.author:
+                  return Verdict(True, (f"passes: {by} opened this PR and pushed its head",))
+              if r.preview and any(not reason.startswith("gate:") for reason in reasons) and not preview_current(facts, r):
+                  if facts.preview_failed:
+                      return Verdict(False, (f"approved by {by}, but the preview of {facts.head[:12]} failed to deploy; a new head deploys it again",))
+                  built = facts.preview_head[:12] if facts.preview_head else "no commit"
+                  return Verdict(False, (f"approved by {by}, but the preview is for {built}, not {facts.head[:12]}",))
+              return Verdict(True, (f"passes: approved by {by}",))
+
+
+          # --- on the runner -------------------------------------------------------------------------------------------------------
+
+
+          def run_name(event: str, action: str, number: int, head_repo_id: int, head_sha: str) -> str:
+              """`land/<event>/<action>/<pr>/<head repo id>/<head sha>`, the workflow's `run-name:` expression in Python."""
+              return f"{RUN_NAME_PREFIX}/{event}/{action}/{number}/{head_repo_id}/{head_sha}"
+
+
+          def refresh_run_name(event: str, action: str, number: int, head_repo_id: int, head_sha: str, base_sha: str, review_id: str) -> str:
+              """land-refresh.yml's `run-name:` in Python: `run_name(...)/<base sha>/<review id>`. The base and the review come
+              from GitHub's event, so a review's run records the base GitHub showed the reviewer; `review_id` is "" off reviews."""
+              return f"{run_name(event, action, number, head_repo_id, head_sha)}/{base_sha}/{review_id}"
+
+
+          class Api:
+              """GitHub's REST API with the job's token. `send(method, url, accept) -> (status, text)` is the one place HTTP
+              happens, so tests replace it."""
+
+              def __init__(self, token: str, base: str = "https://api.github.com", send: Optional[Callable] = None):
+                  self.token, self.base = token, base.rstrip("/")
+                  self.send = send or self._urlopen
+
+              def _urlopen(self, method: str, url: str, accept: str) -> tuple[int, str]:
+                  request = urllib.request.Request(url, method=method, headers={
+                      "Authorization": f"Bearer {self.token}", "Accept": accept, "User-Agent": "land-policy",
+                      "X-GitHub-Api-Version": "2022-11-28"})
+                  try:
+                      with urllib.request.urlopen(request, timeout=30) as response:
+                          return response.status, response.read().decode()
+                  except urllib.error.HTTPError as e:
+                      return e.code, e.read().decode(errors="replace")
+
+              def call(self, method: str, path: str, accept: str = "application/vnd.github+json") -> tuple[int, str]:
+                  return self.send(method, f"{self.base}/{path}", accept)
+
+              def json(self, path: str):
+                  status, text = self.call("GET", path)
+                  if status != 200:
+                      raise RuntimeError(f"GET {path.split('?')[0]}: HTTP {status}")
+                  return json.loads(text)
+
+              def pages(self, path: str) -> list:
+                  joiner = "&" if "?" in path else "?"
+                  items, page = [], 1
+                  while True:
+                      batch = self.json(f"{path}{joiner}per_page=100&page={page}")
+                      items += batch
+                      if len(batch) < 100:
+                          return items
+                      page += 1
+
+              def text_at(self, repo: str, path: str, ref: str) -> Optional[str]:
+                  status, text = self.call("GET", f"repos/{repo}/contents/{path}?ref={urllib.parse.quote(ref, safe='')}", "application/vnd.github.raw")
+                  if status == 404:
+                      return None
+                  if status != 200:
+                      raise RuntimeError(f"GET {path} at {ref}: HTTP {status}")
+                  return text
+
+              def pusher(self, repo: str, branch: str, head: str, sleep: Callable = time.sleep) -> Optional[str]:
+                  """Who made `head` the tip of `branch`: the actor of the newest push, force push, or branch creation that left
+                  it there, unless someone else pushed the same commit to any branch lately (a branch made at the bot's commit
+                  is not the owner's work). An event can arrive before the log has the push, so it asks a few times."""
+                  ref = urllib.parse.quote(f"refs/heads/{branch}", safe="")
+                  for attempt in range(PUSHER_ATTEMPTS):
+                      found = [e for e in self.json(f"repos/{repo}/activity?ref={ref}&per_page=100")
+                               if e.get("after") == head and e.get("activity_type") in PUSHES]
+                      if found:
+                          actor = (found[0].get("actor") or {}).get("login")
+                          others = {(e.get("actor") or {}).get("login") for e in self.json(f"repos/{repo}/activity?per_page=100")
+                                    if e.get("after") == head and e.get("activity_type") in PUSHES}
+                          return actor if others <= {actor} else None
+                      if attempt < PUSHER_ATTEMPTS - 1:
+                          sleep(POLL_S)
+                  return None
+
+              def review_base(self, repo: str, number: int, review_id: int, commit: str) -> Optional[str]:
+                  """The PR's `base.sha` when review `review_id` was submitted on `commit`, from that review's land-refresh run:
+                  the run-name GitHub wrote from the event. None when no such run exists (the refresh workflow predates the
+                  record, or the event's head was not `commit`) or GitHub would not list the runs: the approval then covers only
+                  what it would without the record."""
+                  workflow = REFRESH_PATH.rsplit("/", 1)[1]
+                  status, text = self.call("GET", f"repos/{repo}/actions/workflows/{workflow}/runs?event={REVIEW_EVENT}&head_sha={commit}&per_page=100")
+                  if status != 200:
+                      return None
+                  for run in json.loads(text).get("workflow_runs", []):
+                      if (run.get("head_repository") or {}).get("full_name") != repo:
+                          continue
+                      parts = str(run.get("display_title", "")).split("/")
+                      if (len(parts) == 8 and parts[:2] == [RUN_NAME_PREFIX, REVIEW_EVENT] and parts[3] == str(number)
+                              and parts[5] == commit and parts[7] == str(review_id) and re.fullmatch(r"[0-9a-f]{40}", parts[6])):
+                          return parts[6]
+                  return None
+
+              def base_moves(self, repo: str, number: int, base: str) -> Optional[tuple[tuple[str, Optional[str]], ...]]:
+                  """Every time the PR's base moved under it: its timeline's base changes and force pushes, with the new tip of a
+                  force push taken from the base branch's activity log at the same second when it is there. None when GitHub would
+                  not give the timeline, which counts as a move."""
+                  try:
+                      events = self.pages(f"repos/{repo}/issues/{number}/timeline")
+                  except (RuntimeError, ValueError):
+                      return None
+                  tips = {str(e.get("timestamp")): e.get("after") for e in self._activity(repo, base) if e.get("activity_type") == "force_push"}
+                  return tuple((str(e["created_at"]), tips.get(str(e["created_at"])) if e.get("event") == "base_ref_force_pushed" else None)
+                               for e in events if e.get("event") in ("base_ref_force_pushed", "base_ref_changed") and e.get("created_at"))
+
+              def _activity(self, repo: str, branch: str) -> list:
+                  ref = urllib.parse.quote(f"refs/heads/{branch}", safe="")
+                  status, text = self.call("GET", f"repos/{repo}/activity?ref={ref}&per_page=100")
+                  return json.loads(text) if status == 200 else []
+
+              def became_head(self, repo: str, branch: str, commit: str) -> Optional[str]:
+                  """When `commit` first became the tip of `branch` (a reviewer may have loaded it then, even if the head moved away
+                  and back), from the activity log; None when the log does not say (it holds the newest 100 entries)."""
+                  times = sorted(str(e["timestamp"]) for e in self._activity(repo, branch)
+                                 if e.get("after") == commit and e.get("activity_type") in PUSHES and e.get("timestamp"))
+                  return times[0] if times else None
+
+              def contains(self, repo: str, commit: str, ancestor: str) -> bool:
+                  """Whether `commit` has `ancestor` in its history: GitHub's compare of the two says behind by nothing."""
+                  status, text = self.call("GET", f"repos/{repo}/compare/{ancestor}...{commit}")
+                  return status == 200 and json.loads(text).get("status") in ("ahead", "identical")
+
+              def change_id(self, repo: str, base: str, commit: str) -> Optional[str]:
+                  status, text = self.call("GET", f"repos/{repo}/compare/{urllib.parse.quote(base, safe='')}...{commit}", "application/vnd.github.diff")
+                  return change_id(text) if status == 200 else None
+
+
+          def moved_during(moves: tuple[tuple[str, Optional[str]], ...], became_head: Optional[str], submitted_at: Optional[str],
+                           precedes: Callable[[str], bool]) -> Optional[str]:
+              """When the base moved while the reviewed commit was under review, or None when it did not. Pure but for `precedes`.
+
+              The record is `base.sha` at the submission; GitHub moves `base.sha` when the base is force-pushed or changed, so a
+              move between the moment the commit first became the head and the submission means the reviewer may have read the
+              diff against the base before it. `moves` are (time, the base's new tip or None when unknown); a move whose new tip
+              the commit already contains (`precedes`) happened before the commit existed, as when a stack is rebased bottom-up,
+              and is not one. An unknown time is a move. Times are GitHub's ISO 8601 UTC strings, compared as text."""
+              if not became_head or not submitted_at:
+                  return "unknown"
+              for at, tip in moves:
+                  if became_head <= at <= submitted_at and not (tip and precedes(tip)):
+                      return at
+              return None
+
+
+          def rules_base(pr: dict, default: Optional[str]) -> tuple[str, Optional[str]]:
+              """(the ref `.github/land.json` is read at, why the PR cannot be judged or None). Pure.
+
+              default unknown                       -> refuse: there is no way to tell a lower layer from the default branch
+              a stack whose base ref is the default -> that ref
+              a stack on any other base             -> refuse
+              no stack, base ref is the default     -> that ref, as before stacks
+              no stack, any other base              -> refuse: opened on a lower layer and not linked yet, or unlinked
+              """
+              base = pr["base"]["ref"]
+              if not default:
+                  return base, "GitHub did not name the repository's default branch, so the rules cannot be read"
+              stack = pr.get("stack") or None
+              under = ((stack or {}).get("base") or {}).get("ref") if stack else base
+              if under == default:
+                  return default, None
+              if stack:
+                  return base, f"this PR's stack is based on {under}, not {default}; only the default branch's rules judge it"
+              return base, f"this PR is based on {base}, not {default}: it waits until it is stacked on {default}"
+
+
+          def read_facts(api: Api, repo: str, number: int, payload: dict) -> tuple[Facts, Rules]:
+              """The PR's facts and the default branch's rules, read live. No checkout, so no code from the PR reaches the runner.
+              Raises RuntimeError when the head moved since the event (a newer head has its own run) or a list is incomplete.
+              The head's diff is taken against the base branch, not a base commit, so a base that moved since the PR was opened
+              does not leak its own changes into `change_id`. An approval on an older commit covers that commit against the base
+              branch now, and against the base GitHub showed the reviewer when the review's run recorded it.
+
+              The rules come from the default branch: a stacked PR's stack base, else the PR's base. A base that is neither is a
+              lower layer's branch the PR author controls, so it sets `base_problem` and is never read."""
+              pr = api.json(f"repos/{repo}/pulls/{number}")
+              head = pr["head"]["sha"]
+              if head != payload["pull_request"]["head"]["sha"]:
+                  raise RuntimeError(f"stale head: the PR moved to {head[:12]}, whose own run decides")
+              base = pr["base"]["ref"]
+              rules_ref, problem = rules_base(pr, payload["repository"].get("default_branch"))
+              listed = api.pages(f"repos/{repo}/pulls/{number}/files")
+              if len(listed) < pr["changed_files"]:
+                  raise RuntimeError(f"GitHub listed {len(listed)} of {pr['changed_files']} changed files")
+              files = [name for f in listed for name in (f["filename"], f.get("previous_filename")) if name]
+              latest: dict[str, dict] = {}
+              for review in api.pages(f"repos/{repo}/pulls/{number}/reviews"):
+                  if review.get("user") and review["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                      latest[review["user"]["login"]] = review
+              approved = sorted((login, review["commit_id"], review.get("id"), review.get("submitted_at")) for login, review in latest.items()
+                                if review["state"] == "APPROVED")
+              moves = api.base_moves(repo, number, base) if approved or pr.get("stack") else ()
+              trusted_base = not pr.get("stack") and problem is None and moves == ()
+              ids = {commit: api.change_id(repo, base, commit) for commit in {head, *((commit for _, commit, _, _ in approved) if trusted_base else ())}}
+              covered: dict[tuple[str, str], Approval] = {}
+              for login, commit, review_id, submitted_at in approved:
+                  seen = api.review_base(repo, number, review_id, commit) if review_id is not None else None
+                  void = None
+                  if seen and moves is None:
+                      seen, void = None, "GitHub would not give its timeline, so the base it was reviewed against is unknown"
+                  elif seen and moves:
+                      moved = moved_during(moves, api.became_head(repo, pr["head"]["ref"], commit), submitted_at,
+                                           lambda tip, c=commit: api.contains(repo, c, tip))
+                      if moved:
+                          seen, void = None, f"its base was rewritten while it was under review ({moved}); a new head can be approved"
+                  ids_for = frozenset(filter(None, (api.change_id(repo, seen, commit) if seen else (ids.get(commit) if trusted_base else None),)))
+                  covered[(login, commit)] = Approval(login, commit, ids_for, exact=trusted_base, void=void)
+              head_config_readable = CONFIG_PATH not in files or not rules(api.text_at(repo, CONFIG_PATH, head)).unreadable
+              same_repo = (pr["head"].get("repo") or {}).get("full_name") == repo
+              try:
+                  pusher = api.pusher(repo, pr["head"]["ref"], head) if same_repo else None
+              except RuntimeError:
+                  pusher = None
+              body = pr.get("body") or ""
+              facts = Facts(
+                  head=head, author=pr["user"]["login"], head_pushed_by=pusher, files=tuple(files),
+                  labels=frozenset(label["name"] for label in pr.get("labels", [])), body=body, change_id=ids[head],
+                  approvals=tuple(covered[(login, commit)] for login, commit, _, _ in approved),
+                  changes_requested_by=frozenset(login for login, review in latest.items() if review["state"] == "CHANGES_REQUESTED"),
+                  preview_head=preview_head(body), head_config_readable=head_config_readable,
+                  owner=payload["repository"]["owner"]["login"], base_problem=problem,
+                  preview_failed=bool((mark := preview_mark(body)) and mark["head"] == head and not mark.get("url")))
+              return facts, rules(None if problem else api.text_at(repo, CONFIG_PATH, rules_ref))
+
+
+          def rerun_verdicts(api: Api, repo: str, number: int, head_repo_id: int, head_sha: str, sleep: Callable = time.sleep,
+                             since: Optional[str] = None) -> int:
+              """Rerun this PR's verdict runs for `head_sha` (one, or two after a reopen) and return how many it reran. A run still
+              going read the PR before this event, so it waits for it to finish first, and stops early when the PR's head moved.
+              A second run's green check does not release a PR while the first run's red check stands (prototype P5), so the only
+              way a review, a label, or an edit changes the verdict is to run the same check again. With `since` (GitHub's ISO
+              8601 UTC time, to the second), a head whose verdict run started after it already read what changed then: none."""
+              titles = {run_name(VERDICT_EVENT, action, number, head_repo_id, head_sha) for action in VERDICT_ACTIONS}
+              workflow = WORKFLOW_PATH.rsplit("/", 1)[1]
+              listing = api.json(f"repos/{repo}/actions/workflows/{workflow}/runs?event={VERDICT_EVENT}&head_sha={head_sha}&per_page=100")
+              runs = [r for r in listing["workflow_runs"] if r["display_title"] in titles]
+              if since and any(str(r.get("run_started_at") or "") > since for r in runs):
+                  return 0
+              reran = 0
+              for run in sorted(runs, key=lambda r: r["id"]):
+                  waited = 0
+                  while api.json(f"repos/{repo}/actions/runs/{run['id']}")["status"] != "completed":
+                      if waited >= RERUN_WAIT_S or api.json(f"repos/{repo}/pulls/{number}")["head"]["sha"] != head_sha:
+                          return reran
+                      sleep(POLL_S)
+                      waited += POLL_S
+                  status, _ = api.call("POST", f"repos/{repo}/actions/runs/{run['id']}/rerun")
+                  if status not in (201, 204):
+                      raise RuntimeError(f"rerun of run {run['id']}: HTTP {status}")
+                  print(f"reran verdict run {run['id']}")
+                  reran += 1
+              return reran
+
+
+          def rerun_rewritten(api: Api, repo: str, payload: dict, sleep: Callable = time.sleep) -> int:
+              """A force push of a branch rewrites the base of each open PR on it: their diffs change under heads that did not move,
+              as when a stacked layer is reset to an older commit, so each one's verdict runs again, unless a run for its head
+              started after the push. Pull requests from forks are not land's. Returns how many runs it reran."""
+              ref = str(payload.get("ref") or "")
+              if not (payload.get("forced") and not payload.get("deleted") and ref.startswith("refs/heads/")):
+                  return 0
+              since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(payload["repository"]["pushed_at"])))
+              reran = 0
+              for pr in api.pages(f"repos/{repo}/pulls?state=open&base={urllib.parse.quote(ref[len('refs/heads/'):], safe='')}"):
+                  head_repo = pr["head"].get("repo") or {}
+                  if head_repo.get("full_name") == repo:
+                      reran += rerun_verdicts(api, repo, pr["number"], head_repo["id"], pr["head"]["sha"], sleep, since)
+              return reran
+
+
+          def main(environ: Optional[dict] = None, api: Optional[Api] = None) -> int:
+              """The workflow's one step: the verdict on a new head; the verdicts of the PRs on a force-pushed branch; else a
+              refresh that reruns that head's verdict run."""
+              environ = os.environ if environ is None else environ
+              with open(environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+                  payload = json.load(f)
+              api = api or Api(environ["GH_TOKEN"], environ.get("GITHUB_API_URL", "https://api.github.com"))
+              repo = environ["GITHUB_REPOSITORY"]
+              if environ["GITHUB_EVENT_NAME"] == "push":
+                  print(f"reran {rerun_rewritten(api, repo, payload)} verdict run(s) on {payload.get('ref')}")
+                  return 0
+              pr = payload["pull_request"]
+              if environ["GITHUB_EVENT_NAME"] == VERDICT_EVENT and payload.get("action") in VERDICT_ACTIONS:
+                  try:
+                      result = verdict(*read_facts(api, repo, pr["number"], payload))
+                  except (RuntimeError, ValueError, KeyError) as e:
+                      result = Verdict(False, (f"could not read the pull request: {e}",))
+                  for reason in result.reasons:
+                      print(reason)
+                  if result.wants_review:
+                      print(f"::notice title={REVIEW_WANTED}::{pr['head']['sha']}")
+                  return 0 if result.ok else 1
+              reran = rerun_verdicts(api, repo, pr["number"], pr["head"]["repo"]["id"], pr["head"]["sha"])
+              print(f"reran {reran} verdict run(s) for {pr['head']['sha'][:12]}")
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          LAND_POLICY
