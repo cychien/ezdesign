@@ -1,6 +1,6 @@
 # Installed by `land.py setup` from the land skill. Do not edit here: change the skill and run setup again.
 #
-# A review, a label, or an edited description can change what land/policy decides, but a second green check does not
+# A review, a label, an edited description, or a completed preview can change what land/policy decides, but a second green check does not
 # release a pull request while the first red one stands. So this job reruns that head's land-policy run, found by its
 # run-name, and reports no check of its own that the ruleset reads. A review's run-name also records the base GitHub
 # showed the reviewer (the event's base.sha), which land/policy reads to bind an approval to the diff that was seen.
@@ -14,6 +14,9 @@ on:
     types: [edited, labeled, unlabeled]
   pull_request_review:
     types: [submitted, dismissed]
+  workflow_run:
+    workflows: [land-preview]
+    types: [completed]
   push:
     branches: ["**"]
 
@@ -23,7 +26,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: land-refresh-${{ github.event.pull_request.number || github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}
+  group: land-refresh-${{ github.event.pull_request.number || github.event.workflow_run.id || github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -49,7 +52,7 @@ jobs:
             server uses.
 
           The verdict is a pure function of evidence bound to the head it judges: the PR's files, labels, and description now,
-          each reviewer's latest review with the commit it was given on, the commit the `## Preview` section was built from, and
+          each reviewer's latest review with the commit it was given on, the Deployment for this PR head, and
           `.github/land.json` on the default branch (a stacked PR's stack base, never a lower layer's branch), all read live,
           including who pushed the head, from the repository's activity log rather than the event's sender (the owner opening a
           PR on a branch the bot pushed is not the owner pushing it).
@@ -70,7 +73,7 @@ jobs:
           import urllib.error
           import urllib.parse
           import urllib.request
-          from typing import Callable, Optional
+          from typing import Callable, Literal, Optional
 
           CHECK_NAME = "land/policy"
           REFRESH_NAME = "land/refresh"
@@ -78,15 +81,24 @@ jobs:
           LABEL_NO_REVIEW = "land:no-review"
           LABEL_DO_NOT_MERGE = "do not merge"
           NOT_READY_HEADING = "Not ready to merge"
-          PREVIEW_HEADING = "Preview"
           CONFIG_PATH = ".github/land.json"
           WORKFLOW_PATH = ".github/workflows/land-policy.yml"
           REFRESH_PATH = ".github/workflows/land-refresh.yml"
           WORKFLOW_PATHS = (WORKFLOW_PATH, REFRESH_PATH)
           REVIEW_EVENT = "pull_request_review"
-          GATE_PATHS = (CONFIG_PATH, ".github/workflows/**")
-          PREVIEW_MARK = "<!-- land:preview v1 "
-          MARK_END = " -->"
+          PREVIEW_WORKFLOW = "land-preview"
+          PREVIEW_WORKFLOW_PATH = ".github/workflows/land-preview.yml"
+          PREVIEW_CHECK = "preview/boot"
+          PREVIEW_CONTROL = ".preview/control/**"
+          GATE_PATHS = (CONFIG_PATH, ".github/workflows/**", PREVIEW_CONTROL)
+          PREVIEW_ENVIRONMENT_PREFIX = "land-preview/pr-"
+          PREVIEW_TASK = "land-preview"
+          PREVIEW_RUN_PREFIX = "preview"
+          PREVIEW_ACTIONS = ("opened", "synchronize", "reopened")
+          PREVIEW_SKIP_REASONS = ("fork", "missing-secret")
+          ACTIONS_LOGIN = "github-actions[bot]"
+          DOCS_ROOT_FILE = re.compile(r"(?:README|CONTRIBUTING|CHANGELOG|LICENSE|AGENTS)(?:\.(?:md|markdown|rst|txt))?")
+          LEGACY_PREVIEW_KEYS = ("preview", "preview_cleanup", "preview_timeout_s")
           VERDICT_EVENT = "pull_request_target"
           # The annotation a verdict that waits for a review leaves on its check run, with the head as its message: GitHub moves
           # an approval to the new head when it rebases a stacked layer, so the reviews list cannot tell whether one counts.
@@ -112,7 +124,7 @@ jobs:
               design: tuple[str, ...] = ()
               content: tuple[str, ...] = ()
               reviewers: tuple[str, ...] = ()
-              preview: bool = False
+              preview_required: bool = False
               unreadable: bool = False
 
 
@@ -132,6 +144,29 @@ jobs:
 
 
           @dataclasses.dataclass(frozen=True)
+          class PreviewMissing:
+              pass
+
+
+          @dataclasses.dataclass(frozen=True)
+          class PreviewReady:
+              url: str
+
+
+          @dataclasses.dataclass(frozen=True)
+          class PreviewFailed:
+              reason: str
+
+
+          @dataclasses.dataclass(frozen=True)
+          class PreviewUnavailable:
+              reason: Literal["fork", "missing-secret"]
+
+
+          PreviewEvidence = PreviewMissing | PreviewReady | PreviewFailed | PreviewUnavailable
+
+
+          @dataclasses.dataclass(frozen=True)
           class Facts:
               """The pull request as it is now, bound to `head`."""
 
@@ -145,11 +180,10 @@ jobs:
               change_id: Optional[str]
               approvals: tuple[Approval, ...]
               changes_requested_by: frozenset[str]
-              preview_head: Optional[str]
               head_config_readable: bool            # True when the PR does not touch `.github/land.json`
               owner: str
               base_problem: Optional[str] = None    # why the PR's base cannot be judged: not the default branch, and no stack on it
-              preview_failed: bool = False          # the `## Preview` mark names the head and says its deploy failed
+              preview: PreviewEvidence = dataclasses.field(default_factory=PreviewMissing)
 
 
           @dataclasses.dataclass(frozen=True)
@@ -172,17 +206,7 @@ jobs:
                   value = data.get(key, [])
                   if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
                       problems.append(f"{key} must be a list of non-empty strings")
-              if data.get("preview") is not None and not (isinstance(data["preview"], str) and data["preview"].strip()):
-                  problems.append("preview must be a command or null")
-              if data.get("preview_cleanup") is not None:
-                  if not (isinstance(data["preview_cleanup"], str) and data["preview_cleanup"].strip()):
-                      problems.append("preview_cleanup must be a command or null")
-                  elif not data.get("preview"):
-                      problems.append("preview_cleanup needs a preview command")
-              timeout = data.get("preview_timeout_s", 600)
-              if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
-                  problems.append("preview_timeout_s must be a positive whole number of seconds")
-              unknown = sorted(set(data) - {"version", "mode", "preview", "preview_timeout_s", "preview_cleanup", *LIST_KEYS})
+              unknown = sorted(set(data) - {"version", "mode", *LIST_KEYS, *LEGACY_PREVIEW_KEYS})
               if unknown:
                   problems.append(f"unknown keys: {', '.join(unknown)}")
               return tuple(problems)
@@ -227,12 +251,12 @@ jobs:
               if config_problems(data):
                   return Rules(unreadable=True)
               return Rules(design=tuple(data.get("design", [])), content=tuple(data.get("content", [])),
-                           reviewers=tuple(data.get("reviewers", [])), preview=bool(data.get("preview")))
+                           reviewers=tuple(data.get("reviewers", [])), preview_required=PREVIEW_CHECK in data.get("checks", ()))
 
 
           def review_reasons(files: tuple[str, ...], r: Rules) -> tuple[str, ...]:
               """Why a person must look, one entry per matching file and kind: "gate: <path>", "design: <path>", "content: <path>".
-              The CLI deploys a preview exactly when a design or content entry exists. A renamed file counts under both names,
+              A renamed file counts under both names,
               because `files` holds both."""
               reasons = []
               for kind, globs in (("gate", GATE_PATHS), ("design", r.design), ("content", r.content)):
@@ -299,33 +323,6 @@ jobs:
               return None
 
 
-          def preview_mark(body: str) -> Optional[dict]:
-              """The `## Preview` section's marked first line, decoded: PREVIEW_MARK, one JSON object with a 40-hex `head`, then
-              MARK_END. None for anything else. A failed deploy is a mark too, with no url, so the CLI does not deploy that head
-              again."""
-              text = section(body, PREVIEW_HEADING)
-              if text is None:
-                  return None
-              first = next((line.strip() for line in text.split("\n") if line.strip()), "")
-              if not (first.startswith(PREVIEW_MARK) and first.endswith(MARK_END)):
-                  return None
-              try:
-                  data = json.loads(first[len(PREVIEW_MARK):-len(MARK_END)])
-              except ValueError:
-                  return None
-              if not isinstance(data, dict) or not (isinstance(data.get("head"), str) and re.fullmatch(r"[0-9a-f]{40}", data["head"])):
-                  return None
-              return data
-
-
-          def preview_head(body: str) -> Optional[str]:
-              """The commit a preview was built from, for the verdict: a mark with a url. A failed deploy is no preview, and neither
-              is one removed after the pull request closed."""
-              data = preview_mark(body)
-              live = data and isinstance(data.get("url"), str) and data["url"].strip() and data.get("removed") is not True
-              return data["head"] if live else None
-
-
           def counts(approval: Approval, facts: Facts) -> bool:
               """The approval covers the head: the diff it covers is the head's diff exactly, or it was given on the head itself
               where that alone means the same change (`exact`)."""
@@ -356,11 +353,30 @@ jobs:
               return found[0].login if found else None
 
 
-          def preview_current(facts: Facts, r: Rules) -> bool:
-              """`## Preview` counts for the head: built from it, or from the commit of an approval that counts for the head,
-              since the reviewer approved that commit having seen its preview and the head carries the same diff."""
-              return facts.preview_head is not None and (facts.preview_head == facts.head or
-                                                         any(a.commit == facts.preview_head for a in counting(facts, r)))
+          def docs_only(files: tuple[str, ...]) -> bool:
+              """Every path, both names of a rename included, is documentation: under `docs/`, or a root README, CONTRIBUTING,
+              CHANGELOG, LICENSE, or AGENTS file. An empty diff is not docs-only. The installer vendors this function into CI."""
+              return bool(files) and all(path.startswith("docs/") or DOCS_ROOT_FILE.fullmatch(path) for path in files)
+
+
+          def _needs_preview(facts: Facts, reasons: tuple[str, ...]) -> bool:
+              """A held design or content change with code in it: the only kind whose release waits for its preview. A waived
+              review or a gate-only change has none to wait for, and a docs-only change deploys nothing."""
+              return (LABEL_NO_REVIEW not in facts.labels and any(not reason.startswith("gate:") for reason in reasons)
+                      and not docs_only(facts.files))
+
+
+          def _preview_verdict(facts: Facts, by: str) -> Verdict:
+              head = facts.head[:12]
+              evidence = facts.preview
+              if isinstance(evidence, PreviewReady):
+                  return Verdict(True, (f"passes: approved by {by}, with the preview of {head} at {evidence.url}",))
+              if isinstance(evidence, PreviewUnavailable):
+                  why = "it comes from a fork" if evidence.reason == "fork" else "the repository holds no preview token"
+                  return Verdict(True, (f"passes: approved by {by}; {head} has no preview because {why}",))
+              if isinstance(evidence, PreviewFailed):
+                  return Verdict(False, (f"approved by {by}, but the preview of {head} failed: {evidence.reason}",))
+              return Verdict(False, (f"approved by {by}, but no preview of {head} is ready yet; land-refresh reruns this verdict when land-preview finishes",))
 
 
           def verdict(facts: Facts, r: Rules) -> Verdict:
@@ -377,8 +393,10 @@ jobs:
               by = reviewed_by_owner(facts, r)
               by is None                      -> fail, waits for a reviewer's approval of this head
               by is the author                -> pass
-              r.preview and a design or content reason and not preview_current(facts, r)
-                                              -> fail, the steward deploys one for this head and the edit reruns the verdict
+              preview/boot is a required check and _needs_preview
+                                              -> facts.preview, the head's Deployment: ready or unavailable (a fork, no token)
+                                                 passes; missing, pending, or failed fails, and land-refresh reruns the verdict
+                                                 when land-preview completes
               else                            -> pass
 
               The ruleset does not dismiss stale approvals; this function is what binds an approval to a head.
@@ -405,11 +423,8 @@ jobs:
                   return Verdict(False, (f"waits for {' or '.join(reviewers)} to approve {facts.head[:12]}", *voided, *reasons), wants_review=True)
               if by == facts.author:
                   return Verdict(True, (f"passes: {by} opened this PR and pushed its head",))
-              if r.preview and any(not reason.startswith("gate:") for reason in reasons) and not preview_current(facts, r):
-                  if facts.preview_failed:
-                      return Verdict(False, (f"approved by {by}, but the preview of {facts.head[:12]} failed to deploy; a new head deploys it again",))
-                  built = facts.preview_head[:12] if facts.preview_head else "no commit"
-                  return Verdict(False, (f"approved by {by}, but the preview is for {built}, not {facts.head[:12]}",))
+              if r.preview_required and _needs_preview(facts, reasons):
+                  return _preview_verdict(facts, by)
               return Verdict(True, (f"passes: approved by {by}",))
 
 
@@ -579,6 +594,123 @@ jobs:
               return base, f"this PR is based on {base}, not {default}: it waits until it is stacked on {default}"
 
 
+          def preview_run_name(action: str, number: int, head_repo_id: int, head_sha: str) -> str:
+              """land-preview.yml's `run-name:` for a pull request event, in Python."""
+              return f"{PREVIEW_RUN_PREFIX}/{action}/{number}/{head_repo_id}/{head_sha}"
+
+
+          def parse_preview_run_name(title: object) -> Optional[tuple[str, int, int, str]]:
+              """(action, pull request, head repository id, head) from a land-preview run-name of a deploy, else None: the close,
+              the sweep, and anything else."""
+              parts = str(title or "").split("/")
+              if (len(parts) == 5 and parts[0] == PREVIEW_RUN_PREFIX and parts[1] in PREVIEW_ACTIONS and parts[2].isdigit()
+                      and parts[3].isdigit() and re.fullmatch(r"[0-9a-f]{40}", parts[4])):
+                  return parts[1], int(parts[2]), int(parts[3]), parts[4]
+              return None
+
+
+          def _payload(deployment: dict) -> dict:
+              data = deployment.get("payload")
+              if isinstance(data, str):
+                  try:
+                      data = json.loads(data)
+                  except ValueError:
+                      return {}
+              return data if isinstance(data, dict) else {}
+
+
+          def _untrusted(deployment: dict, run: Optional[dict], repo: str, number: int, head: str) -> Optional[str]:
+              """Why a Deployment is not land-preview's evidence for this head, or None. Any job with `deployments: write` writes
+              as github-actions[bot] with whatever payload it likes, so the run the payload names must be land-preview's own, on
+              `pull_request_target`, for this pull request and head."""
+              data = _payload(deployment)
+              if deployment.get("sha") != head or deployment.get("task") != PREVIEW_TASK:
+                  return "the Deployment is not for this head"
+              if (deployment.get("creator") or {}).get("login") != ACTIONS_LOGIN:
+                  return "the Deployment was not created by GitHub Actions"
+              if deployment.get("transient_environment") is not True or deployment.get("production_environment") is not False:
+                  return "the Deployment is not a transient preview environment"
+              if data.get("version") != 1 or data.get("pull_request") != number or data.get("head") != head:
+                  return "the Deployment's payload does not name this pull request and head"
+              if run is None:
+                  return "the run that wrote the Deployment cannot be read"
+              named = parse_preview_run_name(run.get("display_title"))
+              if (run.get("path") != PREVIEW_WORKFLOW_PATH or run.get("event") != VERDICT_EVENT
+                      or (run.get("repository") or {}).get("full_name") != repo or not named or named[1] != number or named[3] != head):
+                  return f"the Deployment was not written by {PREVIEW_WORKFLOW_PATH} for this pull request and head"
+              return None
+
+
+          def read_preview(api: Api, repo: str, number: int, head: str) -> PreviewEvidence:
+              """The preview evidence for exactly `head`: the newest Deployment in the pull request's preview environment for that
+              commit, checked against the run that wrote it, judged by its latest status alone. An older green Deployment under a
+              newer one is never looked for. A request that fails raises."""
+              environment = urllib.parse.quote(f"{PREVIEW_ENVIRONMENT_PREFIX}{number}", safe="")
+              listed = api.json(f"repos/{repo}/deployments?sha={head}&environment={environment}&task={PREVIEW_TASK}&per_page=1")
+              if not listed:
+                  return PreviewMissing()
+              deployment = listed[0]
+              run_id = _payload(deployment).get("run_id")
+              run = None
+              if isinstance(run_id, int) and not isinstance(run_id, bool):
+                  status, text = api.call("GET", f"repos/{repo}/actions/runs/{run_id}")
+                  if status not in (200, 404):
+                      raise RuntimeError(f"GET actions/runs/{run_id}: HTTP {status}")
+                  run = json.loads(text) if status == 200 else None
+              problem = _untrusted(deployment, run, repo, number, head)
+              if problem:
+                  return PreviewFailed(problem)
+              statuses = api.json(f"repos/{repo}/deployments/{deployment['id']}/statuses?per_page=1")
+              if not statuses:
+                  return PreviewMissing()
+              latest = statuses[0]
+              if (latest.get("creator") or {}).get("login") != ACTIONS_LOGIN:
+                  return PreviewFailed("the Deployment's status was not written by GitHub Actions")
+              state, description = latest.get("state"), str(latest.get("description") or "").strip()
+              if state == "success":
+                  url = str(latest.get("environment_url") or "")
+                  return PreviewReady(url) if re.fullmatch(r"https://[^\s<>\"'`]+", url) else PreviewFailed("the Deployment has no https link")
+              if state in ("failure", "error"):
+                  return PreviewFailed(description or "the deploy failed")
+              skipped = _payload(deployment).get("skipped")
+              if state == "inactive" and skipped in PREVIEW_SKIP_REASONS:
+                  return PreviewUnavailable(skipped)
+              return PreviewMissing()
+
+
+          def refresh_after_preview(api: Api, repo: str, payload: dict, sleep: Callable = time.sleep) -> int:
+              """A completed land-preview run of a pull request's head reruns that head's verdict, so an approval waiting for its
+              preview releases the pull request with every machine off. The run's own fields name the workflow, the event, and the
+              repository; its run-name names the pull request and head (its head_sha is the default branch's). A close, the
+              sweep, another workflow, or a head the pull request has moved from reruns nothing."""
+              run = payload.get("workflow_run") or {}
+              if (run.get("path") != PREVIEW_WORKFLOW_PATH or run.get("event") != VERDICT_EVENT
+                      or (run.get("repository") or {}).get("id") != (payload.get("repository") or {}).get("id")):
+                  return 0
+              named = parse_preview_run_name(run.get("display_title"))
+              if named is None:
+                  return 0
+              _, number, head_repo_id, head = named
+              status, text = api.call("GET", f"repos/{repo}/pulls/{number}")
+              if status == 404:
+                  return 0
+              if status != 200:
+                  raise RuntimeError(f"GET pulls/{number}: HTTP {status}")
+              pr = json.loads(text)
+              if pr.get("state") != "open" or pr["head"]["sha"] != head:
+                  return 0
+              try:
+                  return rerun_verdicts(api, repo, number, head_repo_id, head, sleep)
+              except RuntimeError:
+                  titles = {run_name(VERDICT_EVENT, action, number, head_repo_id, head) for action in VERDICT_ACTIONS}
+                  workflow = WORKFLOW_PATH.rsplit("/", 1)[1]
+                  listing = api.json(f"repos/{repo}/actions/workflows/{workflow}/runs?event={VERDICT_EVENT}&head_sha={head}&per_page=100")
+                  if any(r["display_title"] in titles and r["status"] != "completed" for r in listing["workflow_runs"]):
+                      print("a refresh for this head is already rerunning its verdict")
+                      return 0
+                  raise
+
+
           def read_facts(api: Api, repo: str, number: int, payload: dict) -> tuple[Facts, Rules]:
               """The PR's facts and the default branch's rules, read live. No checkout, so no code from the PR reaches the runner.
               Raises RuntimeError when the head moved since the event (a newer head has its own run) or a list is incomplete.
@@ -627,15 +759,18 @@ jobs:
               except RuntimeError:
                   pusher = None
               body = pr.get("body") or ""
+              rule = rules(None if problem else api.text_at(repo, CONFIG_PATH, rules_ref))
               facts = Facts(
                   head=head, author=pr["user"]["login"], head_pushed_by=pusher, files=tuple(files),
                   labels=frozenset(label["name"] for label in pr.get("labels", [])), body=body, change_id=ids[head],
                   approvals=tuple(covered[(login, commit)] for login, commit, _, _ in approved),
                   changes_requested_by=frozenset(login for login, review in latest.items() if review["state"] == "CHANGES_REQUESTED"),
-                  preview_head=preview_head(body), head_config_readable=head_config_readable,
-                  owner=payload["repository"]["owner"]["login"], base_problem=problem,
-                  preview_failed=bool((mark := preview_mark(body)) and mark["head"] == head and not mark.get("url")))
-              return facts, rules(None if problem else api.text_at(repo, CONFIG_PATH, rules_ref))
+                  head_config_readable=head_config_readable, owner=payload["repository"]["owner"]["login"],
+                  base_problem=problem)
+              by = reviewed_by_owner(facts, rule)
+              if rule.preview_required and by and by != facts.author and _needs_preview(facts, review_reasons(facts.files, rule)):
+                  facts = dataclasses.replace(facts, preview=read_preview(api, repo, number, head))
+              return facts, rule
 
 
           def rerun_verdicts(api: Api, repo: str, number: int, head_repo_id: int, head_sha: str, sleep: Callable = time.sleep,
@@ -693,6 +828,9 @@ jobs:
               repo = environ["GITHUB_REPOSITORY"]
               if environ["GITHUB_EVENT_NAME"] == "push":
                   print(f"reran {rerun_rewritten(api, repo, payload)} verdict run(s) on {payload.get('ref')}")
+                  return 0
+              if environ["GITHUB_EVENT_NAME"] == "workflow_run":
+                  print(f"reran {refresh_after_preview(api, repo, payload)} verdict run(s)")
                   return 0
               pr = payload["pull_request"]
               if environ["GITHUB_EVENT_NAME"] == VERDICT_EVENT and payload.get("action") in VERDICT_ACTIONS:
